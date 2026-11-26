@@ -178,6 +178,44 @@ impl RemotePathState {
         self.emit_pending_resolve_requests(result.err());
     }
 
+    /// The addresses to try when the selected path stopped working, best first and at most `max`.
+    ///
+    /// Addresses that were validated before (a connection used them, or they were once open) come
+    /// first, then addresses the application added, then those only a lookup service reported
+    /// (they may be advertised by the peer and can name third parties); addresses known to be
+    /// unusable are left out.
+    pub(super) fn failover_candidates(
+        &self,
+        exclude: &transports::Addr,
+        max: usize,
+    ) -> Vec<transports::Addr> {
+        let rank = |state: &PathState| -> u8 {
+            if matches!(state.status, PathStatus::Open | PathStatus::Inactive(_))
+                || state.sources.contains_key(&Source::Connection)
+            {
+                0
+            } else if state.sources.contains_key(&Source::App) {
+                1
+            } else {
+                2
+            }
+        };
+        let mut ranked: Vec<(u8, &transports::Addr)> = self
+            .paths
+            .iter()
+            .filter(|(addr, state)| {
+                *addr != exclude && !matches!(state.status, PathStatus::Unusable)
+            })
+            .map(|(addr, state)| (rank(state), addr))
+            .collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        ranked
+            .into_iter()
+            .take(max)
+            .map(|(_, addr)| addr.clone())
+            .collect()
+    }
+
     /// Returns an iterator over the addresses of all paths.
     pub(super) fn addrs(&self) -> impl Iterator<Item = &transports::Addr> {
         self.paths.keys()
@@ -571,6 +609,39 @@ mod tests {
         assert!(matches!(path.status, PathStatus::Open));
         assert_eq!(path.sources.len(), 1);
         assert!(path.sources.contains_key(&source));
+    }
+
+    /// Failover candidates: validated addresses first, then application-added, then lookup-only;
+    /// unusable ones and the dead address are left out; at most `max`.
+    #[test]
+    fn failover_candidates_are_ranked_bounded_and_skip_unusable() {
+        let mut state = RemotePathState::new(Default::default());
+        let dead = ip_addr(1);
+        let validated = ip_addr(2);
+        let app = ip_addr(3);
+        let lookup = ip_addr(4);
+        let unusable = ip_addr(5);
+        state.insert_open_path(validated.clone(), Source::Connection);
+        state.insert_multiple([app.clone()].into_iter(), Source::App);
+        state.insert_multiple(
+            [lookup.clone()].into_iter(),
+            Source::AddressLookup { name: "dns".into() },
+        );
+        state.insert_multiple([dead.clone(), unusable.clone()].into_iter(), Source::App);
+        state.paths.get_mut(&unusable).unwrap().status = PathStatus::Unusable;
+
+        let all = state.failover_candidates(&dead, 10);
+        assert_eq!(
+            all.len(),
+            3,
+            "the dead and the unusable address are left out: {all:?}"
+        );
+        assert_eq!(all[0], validated, "a validated address comes first");
+        assert_eq!(all[1], app, "then an application-added one");
+        assert_eq!(all[2], lookup, "lookup-only addresses come last");
+
+        let two = state.failover_candidates(&dead, 2);
+        assert_eq!(two, vec![validated, app], "at most `max` are returned");
     }
 
     #[test]

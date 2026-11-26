@@ -81,7 +81,8 @@ pub(crate) use packet_crypto::EncryptionLevel;
 
 mod paths;
 pub use paths::{
-    ClosedPath, PathAbandonReason, PathEvent, PathId, PathStatus, RttEstimator, SetPathStatusError,
+    ClosedPath, PATH_UNRESPONSIVE_PTO_COUNT, PathAbandonReason, PathEvent, PathId, PathStatus,
+    RttEstimator, SetPathStatusError,
 };
 use paths::{PathData, PathState};
 
@@ -2706,6 +2707,7 @@ impl Connection {
         stats.cwnd = path.data.congestion.window();
         stats.bandwidth_estimate = path.data.congestion.metrics().bandwidth_estimate;
         stats.current_mtu = path.data.mtud.current_mtu();
+        stats.pto_count = path.data.pto_count;
         Some(stats)
     }
 
@@ -3085,7 +3087,7 @@ impl Connection {
         // exponential backoff from the PTO timer and would result in too many tail-loss
         // probes being sent.
         if self.peer_completed_handshake_address_validation() {
-            self.path_data_mut(path).pto_count = 0;
+            self.reset_pto_count(path);
         }
 
         // Explicit congestion notification
@@ -3247,6 +3249,17 @@ impl Connection {
         );
     }
 
+    /// Restarts the path's probe-timeout streak; a path that was reported unresponsive is reported
+    /// responsive again.
+    fn reset_pto_count(&mut self, path_id: PathId) {
+        let data = self.path_data_mut(path_id);
+        data.pto_count = 0;
+        if std::mem::take(&mut data.unresponsive_reported) {
+            self.events
+                .push_back(Event::Path(PathEvent::Responsive { id: path_id }));
+        }
+    }
+
     /// Handle a [`PathTimer::LossDetection`] timeout.
     ///
     /// This timer expires for two reasons:
@@ -3293,8 +3306,10 @@ impl Connection {
         pns.loss_probes = pns.loss_probes.saturating_add(count);
         let path_data = self.path_data_mut(path_id);
         path_data.pto_count = path_data.pto_count.saturating_add(1);
-        let unresponsive = path_data.pto_count == paths::PATH_UNRESPONSIVE_PTO_COUNT;
+        let unresponsive =
+            path_data.pto_count >= paths::PATH_UNRESPONSIVE_PTO_COUNT && !path_data.unresponsive_reported;
         if unresponsive {
+            path_data.unresponsive_reported = true;
             self.events
                 .push_back(Event::Path(PathEvent::Unresponsive { id: path_id }));
         }
@@ -5987,8 +6002,8 @@ impl Connection {
             // RTT are intentionally preserved for recoverable paths. We explicitly allow
             // this reset also during the handshake, so do not check
             // Self::peer_competed_handshake_address_validation.
-            if let Some(path) = self.paths.get_mut(&path_id) {
-                path.data.pto_count = 0;
+            if self.paths.contains_key(&path_id) {
+                self.reset_pto_count(path_id);
             }
             self.set_loss_detection_timer(now, path_id);
 

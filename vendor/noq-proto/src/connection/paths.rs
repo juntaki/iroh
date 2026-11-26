@@ -5,18 +5,18 @@ use thiserror::Error;
 use tracing::{debug, trace};
 
 use super::{
-    PathStats, SpaceKind,
     mtud::MtuDiscovery,
     pacing::Pacer,
     spaces::{PacketNumberSpace, SentPacket},
+    PathStats, SpaceKind,
 };
 use crate::{
-    ConnectionId, Duration, FourTuple, Instant, IntMap, TIMER_GRANULARITY, TransportConfig,
-    TransportErrorCode, VarInt,
     coding::{self, Decodable, Encodable},
     congestion,
     connection::{MAX_BACKOFF_EXPONENT, MAX_PTO_INTERVAL},
     frame::ObservedAddr,
+    ConnectionId, Duration, FourTuple, Instant, IntMap, TransportConfig, TransportErrorCode,
+    VarInt, TIMER_GRANULARITY,
 };
 
 #[cfg(feature = "qlog")]
@@ -241,6 +241,9 @@ pub(super) struct PathData {
     ///
     /// [`LossDetection`]: super::timer::PathTimer::LossDetection
     pub(super) pto_count: u32,
+    /// Whether [`PathEvent::Unresponsive`] was emitted for the current streak (cleared, with a
+    /// [`PathEvent::Responsive`], by the next acknowledgement).
+    pub(super) unresponsive_reported: bool,
 
     //
     // Per-path idle & keep alive
@@ -340,6 +343,7 @@ impl PathData {
             status: Default::default(),
             first_packet: None,
             pto_count: 0,
+            unresponsive_reported: false,
             idle_timeout: config.default_path_max_idle_timeout,
             keep_alive: config.default_path_keep_alive_interval,
             permit_idle_reset: true,
@@ -388,6 +392,7 @@ impl PathData {
             status: prev.status.clone(),
             first_packet: None,
             pto_count: 0,
+            unresponsive_reported: false,
             idle_timeout: prev.idle_timeout,
             keep_alive: prev.keep_alive,
             permit_idle_reset: true,
@@ -1041,8 +1046,9 @@ pub enum PathStatus {
 
 /// Consecutive probe timeouts on one path after which [`PathEvent::Unresponsive`] is emitted.
 ///
-/// Each timeout doubles the wait, so on a path with a 1 ms round trip three timeouts are
-/// about 0.2 s and on one with 100 ms about 2 s of silence.
+/// A failover heuristic, not RFC 9002 persistent congestion (which measures a lost-packet span
+/// against three UNBACKED-OFF probe intervals): each timeout doubles the wait, so on a path with a
+/// 1 ms round trip three timeouts are about 0.2 s and on one with 100 ms about 2 s of silence.
 pub const PATH_UNRESPONSIVE_PTO_COUNT: u32 = 3;
 
 /// Application events about paths
@@ -1098,9 +1104,17 @@ pub enum PathEvent {
     /// [`PATH_UNRESPONSIVE_PTO_COUNT`]; the count restarts at the next acknowledgement. The path
     /// is still open and keeps being probed: nothing here closes it. An application that has
     /// another path can move its traffic there without waiting for the path's idle timeout.
+    /// The event can be dropped by a lagging subscriber: [`PathStats::pto_count`] gives the same
+    /// fact on demand.
     #[non_exhaustive]
     Unresponsive {
         /// The path that stopped being acknowledged.
+        id: PathId,
+    },
+    /// The path that was reported [`Self::Unresponsive`] was acknowledged again.
+    #[non_exhaustive]
+    Responsive {
+        /// The path that is acknowledged again.
         id: PathId,
     },
     /// Received an observation of our external address from the peer.

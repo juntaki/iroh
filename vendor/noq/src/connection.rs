@@ -1826,7 +1826,7 @@ impl State {
                 Path(evt @ PathEvent::RemoteStatus { .. }) => {
                     self.path_events.send(evt).ok();
                 }
-                Path(evt @ PathEvent::Unresponsive { .. }) => {
+                Path(evt @ PathEvent::Unresponsive { .. } | evt @ PathEvent::Responsive { .. }) => {
                     self.path_events.send(evt).ok();
                 }
                 NatTraversal(update) => {
