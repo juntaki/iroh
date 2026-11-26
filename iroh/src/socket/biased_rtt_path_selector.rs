@@ -320,4 +320,40 @@ mod tests {
         let v4 = v4(1);
         assert_eq!(select_with_default(Some(&v4), vec![]), None);
     }
+
+    /// A selected path that stopped being acknowledged keeps its last good RTT, so by RTT alone
+    /// nothing would ever replace it (a same-tier challenger must be 5 ms better). Once the path is
+    /// marked unresponsive the selector no longer sees it: the challenger wins at any RTT, and with
+    /// no challenger the selection stays where it is.
+    #[test]
+    fn an_unresponsive_path_is_replaced_by_any_other_path() {
+        let dead = v4(1);
+        let other = v4(2);
+
+        // Without the mark the dead path (1 ms, stale) keeps the selection against a 3 ms path.
+        let ctx = PathSelectionContext::for_test(Some(&dead), vec![psd(&dead, 1), psd(&other, 3)]);
+        assert_eq!(
+            BiasedRttPathSelector::default().select(&ctx).selected(),
+            None
+        );
+
+        // With the mark the other path is selected, however slow.
+        let ctx = PathSelectionContext::for_test_excluding(
+            Some(&dead),
+            vec![psd(&dead, 1), psd(&other, 300)],
+            Some(&dead),
+        );
+        assert_eq!(
+            BiasedRttPathSelector::default().select(&ctx).selected(),
+            Some(&other)
+        );
+
+        // With nothing else to choose the selection is left alone.
+        let ctx =
+            PathSelectionContext::for_test_excluding(Some(&dead), vec![psd(&dead, 1)], Some(&dead));
+        assert_eq!(
+            BiasedRttPathSelector::default().select(&ctx).selected(),
+            None
+        );
+    }
 }

@@ -156,6 +156,13 @@ struct State {
     ///
     /// We only select a path once the path is functional in Noq.
     selected_path: Option<transports::FourTuple>,
+    /// A path whose probe timeouts kept firing without an acknowledgement (noq's
+    /// `PathEvent::Unresponsive`).
+    ///
+    /// The path selector does not see it: the selected path would otherwise stay selected on its
+    /// last good RTT until the transport abandons it on its idle timeout. Cleared when the path
+    /// is abandoned. While no other path exists the selection stays where it is.
+    unresponsive_path: Option<transports::FourTuple>,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
@@ -198,6 +205,7 @@ impl RemoteStateActor {
                 paths: RemotePathState::new(metrics),
                 last_holepunch: None,
                 selected_path: Default::default(),
+                unresponsive_path: None,
                 scheduled_holepunch: None,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
@@ -616,6 +624,10 @@ impl RemoteStateActor {
                     self.state.paths.abandoned_path(&network_path.remote());
                 }
 
+                if self.state.unresponsive_path.as_ref() == Some(&network_path) {
+                    self.state.unresponsive_path = None;
+                }
+
                 event!(
                     target: "iroh::_events::path::abandoned",
                     Level::DEBUG,
@@ -628,6 +640,33 @@ impl RemoteStateActor {
 
                 // If the remote closed our selected path, select a new one.
                 self.select_path();
+            }
+            NoqPathEvent::Unresponsive { id, .. } => {
+                let Some(network_path) = conn_state.paths.get(&id).cloned() else {
+                    trace!(%id, "unresponsive event for unknown path");
+                    return;
+                };
+                if self.state.selected_path.as_ref() != Some(&network_path) {
+                    // Only the path carrying the traffic matters: a standby path that goes
+                    // quiet costs nothing.
+                    return;
+                }
+                debug!(%conn_id, %id, %network_path, "selected path is unresponsive");
+                self.state.unresponsive_path = Some(network_path.clone());
+                // Open every other known address: whichever validates first and is better than
+                // nothing becomes the selection (`select_path` runs on its Established event),
+                // and `apply_selected_path` then closes this one as redundant.
+                let candidates = self
+                    .state
+                    .paths
+                    .addrs()
+                    .filter(|addr| **addr != network_path.remote())
+                    .map(|addr| transports::FourTuple::from_remote(addr.clone()))
+                    .collect::<Vec<_>>();
+                for open_addr in candidates {
+                    self.state
+                        .open_path_on_conn(conn_id, conn_state, &conn, &open_addr);
+                }
             }
             NoqPathEvent::Discarded { id, path_stats, .. } => {
                 trace!(%id, ?path_stats, "path discarded");
@@ -653,7 +692,11 @@ impl RemoteStateActor {
     fn select_path(&mut self) {
         let current_path = self.state.selected_path.as_ref();
         let selected_addr = {
-            let ctx = PathSelectionContext::new(current_path, &self.connections);
+            let ctx = PathSelectionContext::new(
+                current_path,
+                &self.connections,
+                self.state.unresponsive_path.as_ref(),
+            );
             self.state.path_selector.select(&ctx).selected().cloned()
         };
 
@@ -1328,6 +1371,8 @@ impl ConnectionState {
 #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
 pub struct PathSelectionContext<'a> {
     current: Option<&'a transports::FourTuple>,
+    /// A path that must not be selected (it stopped being acknowledged).
+    excluded: Option<&'a transports::FourTuple>,
     source: PathsSource<'a>,
 }
 
@@ -1345,9 +1390,11 @@ impl<'a> PathSelectionContext<'a> {
     fn new(
         current: Option<&'a transports::FourTuple>,
         connections: &'a FxHashMap<ConnId, ConnectionState>,
+        excluded: Option<&'a transports::FourTuple>,
     ) -> Self {
         Self {
-            current,
+            current: current.filter(|path| Some(*path) != excluded),
+            excluded,
             source: PathsSource::Live(connections),
         }
     }
@@ -1358,8 +1405,19 @@ impl<'a> PathSelectionContext<'a> {
         current: Option<&'a transports::FourTuple>,
         paths: Vec<PathSelectionData<'a>>,
     ) -> Self {
+        Self::for_test_excluding(current, paths, None)
+    }
+
+    /// Like [`Self::for_test`], with a path the selector must not see (an unresponsive one).
+    #[cfg(test)]
+    pub(crate) fn for_test_excluding(
+        current: Option<&'a transports::FourTuple>,
+        paths: Vec<PathSelectionData<'a>>,
+        excluded: Option<&'a transports::FourTuple>,
+    ) -> Self {
         Self {
-            current,
+            current: current.filter(|path| Some(*path) != excluded),
+            excluded,
             source: PathsSource::Test(paths),
         }
     }
@@ -1380,13 +1438,22 @@ impl<'a> PathSelectionContext<'a> {
                     .values()
                     .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
                     .flat_map(|(state, conn)| {
-                        state.paths.iter().map(move |(path_id, addr)| {
-                            PathSelectionData::live(addr, *path_id, conn.clone())
-                        })
+                        state
+                            .paths
+                            .iter()
+                            .filter(|(_, addr)| Some(*addr) != self.excluded)
+                            .map(move |(path_id, addr)| {
+                                PathSelectionData::live(addr, *path_id, conn.clone())
+                            })
                     }),
             ),
             #[cfg(test)]
-            PathsSource::Test(paths) => Box::new(paths.iter().cloned()),
+            PathsSource::Test(paths) => Box::new(
+                paths
+                    .iter()
+                    .filter(|data| Some(data.network_path()) != self.excluded)
+                    .cloned(),
+            ),
         }
     }
 }

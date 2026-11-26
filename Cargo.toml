@@ -58,3 +58,9 @@ trait_method_marked_deprecated = { required-update = "minor" }
 type_associated_const_marked_deprecated = { required-update = "minor" }
 type_marked_deprecated = { required-update = "minor" }
 type_method_marked_deprecated = { required-update = "minor" }
+
+# Path failover (see vendor/README.md): noq-proto reports a path whose probe timeouts keep
+# firing, noq forwards the event, iroh moves off the path.
+[patch.crates-io]
+noq = { path = "vendor/noq" }
+noq-proto = { path = "vendor/noq-proto" }
