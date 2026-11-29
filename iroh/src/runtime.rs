@@ -69,6 +69,15 @@ impl noq::Runtime for Runtime {
         noq::TokioRuntime.new_timer(i)
     }
 
+    // The clock the timers above run on (tokio's), not the trait default `std::time::Instant::now()`:
+    // with a paused/simulated tokio clock the two differ, and a driver that compares deadlines on the
+    // timers' clock against `now()` on another spins (`ConnectionDriver::drive_timer`). Identical to
+    // the default whenever tokio's clock is not paused.
+    #[cfg(not(wasm_browser))]
+    fn now(&self) -> std::time::Instant {
+        noq::TokioRuntime.now()
+    }
+
     #[cfg(wasm_browser)]
     fn new_timer(&self, deadline: n0_future::time::Instant) -> Pin<Box<dyn noq::AsyncTimer>> {
         Box::pin(web::Timer(n0_future::time::sleep_until(deadline)))
