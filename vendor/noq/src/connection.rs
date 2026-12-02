@@ -68,6 +68,7 @@ impl Connecting {
                 runtime.clone(),
             )),
             shared: Shared::default(),
+            stable_id: next_stable_id(),
         })));
 
         let driver = ConnectionDriver(conn.clone());
@@ -1403,7 +1404,7 @@ impl ConnectionRef {
     }
 
     pub(crate) fn stable_id(&self) -> usize {
-        &*self.0 as *const _ as usize
+        self.0.stable_id
     }
 
     pub(crate) fn weak_handle(&self) -> WeakConnectionHandle {
@@ -1447,6 +1448,16 @@ pub(crate) struct ConnectionInner {
     /// Kept private intentionally, use [`Self::lock_and_wake`].
     state: Mutex<State>,
     pub(crate) shared: Shared,
+    /// Unique for the life of the process and fixed for the life of the connection: a counter in
+    /// creation order. It used to be the address of the allocation, which is reused after a connection
+    /// is freed and orders connections differently in every process.
+    stable_id: usize,
+}
+
+/// The next connection's [`ConnectionInner::stable_id`].
+fn next_stable_id() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl ConnectionInner {
@@ -2050,3 +2061,16 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
 const MAX_TRANSMIT_SEGMENTS: NonZeroUsize = NonZeroUsize::new(10).expect("known");
+
+#[cfg(test)]
+mod stable_id_tests {
+    use super::next_stable_id;
+
+    /// Ids are handed out in creation order and never repeat, so ordering connections by id orders them
+    /// by age and the order is the same in every process.
+    #[test]
+    fn stable_ids_increase_and_never_repeat() {
+        let ids: Vec<usize> = (0..64).map(|_| next_stable_id()).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    }
+}
